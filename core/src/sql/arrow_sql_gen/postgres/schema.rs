@@ -86,7 +86,11 @@ pub(crate) fn pg_data_type_to_arrow_type(
         "line" | "lseg" | "box" | "path" | "polygon" | "circle" => Ok(DataType::Binary),
         "inet" | "cidr" | "macaddr" => Ok(DataType::Utf8),
         "bit" | "bit varying" => Ok(DataType::Binary),
-        "tsvector" | "tsquery" => Ok(DataType::LargeUtf8),
+        // `tsvector`/`tsquery` have no arm in the row decoder (`rows_to_arrow`), so a
+        // column of either type registered but failed on every scan that read it, for
+        // example the full-schema scan behind a materialized `COUNT(*)`. They take the
+        // unsupported path instead, so `UnsupportedTypeAction` decides at registration:
+        // `Warn`/`Ignore` omit the column, `Error`/`String` refuse the table.
         "xml" | "json" => Ok(DataType::Utf8),
         // `Name` is a 64 bytes (varchar) / internal type for object names
         "\"Name\"" => Ok(DataType::Utf8),
@@ -589,17 +593,22 @@ mod tests {
             DataType::Utf8
         );
 
-        // Test text search types
-        assert_eq!(
-            pg_data_type_to_arrow_type("tsvector", &context, None)
-                .expect("Failed to convert tsvector"),
-            DataType::LargeUtf8
-        );
-        assert_eq!(
-            pg_data_type_to_arrow_type("tsquery", &context, None)
-                .expect("Failed to convert tsquery"),
-            DataType::LargeUtf8
-        );
+        // Text search types have no row decoder arm, so the catalog does not map them
+        // under any action (the action is applied by the caller, see postgresconn).
+        for action in [
+            UnsupportedTypeAction::Error,
+            UnsupportedTypeAction::Warn,
+            UnsupportedTypeAction::Ignore,
+            UnsupportedTypeAction::String,
+        ] {
+            let ctx = context.clone().with_unsupported_type_action(action);
+            for pg_type in ["tsvector", "tsquery"] {
+                assert!(
+                    pg_data_type_to_arrow_type(pg_type, &ctx, None).is_err(),
+                    "{pg_type} must not be mapped under {action:?}"
+                );
+            }
+        }
 
         // Test bpchar type
         assert_eq!(

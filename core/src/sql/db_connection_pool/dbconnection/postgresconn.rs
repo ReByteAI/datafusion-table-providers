@@ -521,33 +521,7 @@ impl PostgresConnection {
         columns: Vec<ColumnDef>,
         variant: PostgresVariant,
     ) -> Result<SchemaRef, super::Error> {
-        let mut fields = Vec::new();
-        for column in columns {
-            let mut context =
-                ParseContext::new().with_unsupported_type_action(self.unsupported_type_action);
-
-            if let Some(type_details) = column.type_details {
-                context = context.with_type_details(type_details);
-            };
-
-            let Ok(arrow_type) =
-                pg_data_type_to_arrow_type(&column.data_type, &context, Some(variant))
-            else {
-                handle_unsupported_type_error(
-                    self.unsupported_type_action,
-                    super::Error::UnsupportedDataType {
-                        data_type: column.data_type.clone(),
-                        field_name: column.name.clone(),
-                    },
-                )?;
-
-                continue;
-            };
-
-            fields.push(Field::new(column.name, arrow_type, column.nullable));
-        }
-
-        Ok(Arc::new(Schema::new(fields)))
+        schema_from_column_defs(columns, variant, self.unsupported_type_action)
     }
 
     /// The Arrow schemas of `relations` in `schema_name`, resolved in one round
@@ -804,6 +778,94 @@ impl PostgresConnection {
             })?;
 
         Ok(rec.schema())
+    }
+}
+
+/// Arrow schema for one relation's [`ColumnDef`]s under `unsupported_type_action`.
+///
+/// A column whose type the catalog does not map is refused (`Error`, `String`), or
+/// omitted with the standard warning (`Warn`) or silently (`Ignore`).
+fn schema_from_column_defs(
+    columns: Vec<ColumnDef>,
+    variant: PostgresVariant,
+    unsupported_type_action: UnsupportedTypeAction,
+) -> Result<SchemaRef, super::Error> {
+    let mut fields = Vec::new();
+    for column in columns {
+        let mut context = ParseContext::new().with_unsupported_type_action(unsupported_type_action);
+
+        if let Some(type_details) = column.type_details {
+            context = context.with_type_details(type_details);
+        };
+
+        let Ok(arrow_type) = pg_data_type_to_arrow_type(&column.data_type, &context, Some(variant))
+        else {
+            handle_unsupported_type_error(
+                unsupported_type_action,
+                super::Error::UnsupportedDataType {
+                    data_type: column.data_type.clone(),
+                    field_name: column.name.clone(),
+                },
+            )?;
+
+            continue;
+        };
+
+        fields.push(Field::new(column.name, arrow_type, column.nullable));
+    }
+
+    Ok(Arc::new(Schema::new(fields)))
+}
+
+#[cfg(test)]
+mod unsupported_type_tests {
+    use super::{schema_from_column_defs, ColumnDef, PostgresVariant};
+    use crate::UnsupportedTypeAction;
+
+    fn film() -> Vec<ColumnDef> {
+        ["integer", "tsvector", "year", "text"]
+            .iter()
+            .zip(["film_id", "fulltext", "release_year", "title"])
+            .map(|(data_type, name)| ColumnDef {
+                name: name.to_string(),
+                data_type: (*data_type).to_string(),
+                nullable: true,
+                type_details: None,
+            })
+            .collect()
+    }
+
+    fn names(action: UnsupportedTypeAction) -> Vec<String> {
+        schema_from_column_defs(film(), PostgresVariant::Default, action)
+            .expect("schema under a dropping action")
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect()
+    }
+
+    #[test]
+    fn warn_and_ignore_omit_tsvector_like_other_unsupported_types() {
+        assert_eq!(names(UnsupportedTypeAction::Warn), ["film_id", "title"]);
+        assert_eq!(names(UnsupportedTypeAction::Ignore), ["film_id", "title"]);
+    }
+
+    #[test]
+    fn error_and_string_refuse_tsvector() {
+        for action in [UnsupportedTypeAction::Error, UnsupportedTypeAction::String] {
+            let only_tsvector = vec![ColumnDef {
+                name: "fulltext".to_string(),
+                data_type: "tsvector".to_string(),
+                nullable: true,
+                type_details: None,
+            }];
+            let error = schema_from_column_defs(only_tsvector, PostgresVariant::Default, action)
+                .expect_err("tsvector must be refused");
+            assert_eq!(
+                error.to_string(),
+                "The field 'fulltext' has an unsupported data type: tsvector."
+            );
+        }
     }
 }
 
